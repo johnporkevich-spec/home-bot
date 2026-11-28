@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import html
 import os
 import sqlite3
 import speech_recognition as sr
@@ -89,7 +90,6 @@ async def sync_lists(category: str):
                 reply_markup=kb
             )
         except Exception:
-            # Игнорируем, если сообщение не изменилось или пользователь его удалил
             pass
 
 
@@ -106,20 +106,24 @@ main_kb = ReplyKeyboardMarkup(
 def build_list_kb(category: str):
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
-            "SELECT id, text, done FROM items WHERE category = ? ORDER BY done ASC, id DESC",
+            "SELECT id, text, done, added_by FROM items WHERE category = ? ORDER BY done ASC, id DESC",
             (category,)
         ).fetchall()
 
     buttons = []
-    for item_id, text, done in rows:
+    for item_id, text, done, added_by in rows:
         status = "✅" if done else "⬜"
+        author_tag = f" ({added_by})" if added_by else ""
         buttons.append([
-            InlineKeyboardButton(text=f"{status} {text}", callback_data=f"toggle:{category}:{item_id}")
+            InlineKeyboardButton(
+                text=f"{status} {text}{author_tag}",
+                callback_data=f"toggle:{category}:{item_id}"
+            )
         ])
 
     buttons.append([
         InlineKeyboardButton(text="➕ Добавить", callback_data=f"add:{category}"),
-        InlineKeyboardButton(text="🗑 Убрать готовое", callback_data=f"clear:{category}")
+        InlineKeyboardButton(text="🗑 Очистить готовое", callback_data=f"clear:{category}")
     ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -132,7 +136,7 @@ def build_bills_kb():
     for bill_id, title, amount, day in rows:
         buttons.append([
             InlineKeyboardButton(
-                text=f"🗑 {day}-е число | {title} ({amount})",
+                text=f"📅 {day}-е число · {title} — {amount}",
                 callback_data=f"del_bill:{bill_id}"
             )
         ])
@@ -148,12 +152,19 @@ def is_allowed(user_id: int) -> bool:
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     if not is_allowed(message.from_user.id):
-        return await message.answer("Это личный семейный бот. Доступ закрыт.")
-    await message.answer(
-        "Привет! Это наш общий бытовой органайзер.\n"
-        "Пользуйся кнопками ниже или просто отправь голосовое, чтобы добавить покупки.",
-        reply_markup=main_kb
+        return await message.answer("🔒 Это личный домашний бот. Доступ закрыт.")
+
+    name = USER_NAMES.get(message.from_user.id, "привет")
+    welcome_text = (
+        f"🏡 <b>Привет, {name}!</b>\n"
+        f"Это наш общий домашний органайзер.\n\n"
+        f"• <b>🛒 Покупки</b> — общий список в магазин\n"
+        f"• <b>🧹 Дела</b> — домашние задачи\n"
+        f"• <b>💸 Платежи</b> — регулярные счета и напоминания\n\n"
+        f"<blockquote>🎙 <b>Голосовой ввод:</b> просто запиши голосовое, и товары сами попадут в покупки. "
+        f"Если начать со слова <i>«дело»</i> — задача улетит в домашние дела.</blockquote>"
     )
+    await message.answer(welcome_text, reply_markup=main_kb, parse_mode="HTML")
 
 
 @dp.message(F.text == "🛒 Покупки")
@@ -161,8 +172,11 @@ async def show_shop(message: types.Message, state: FSMContext):
     if not is_allowed(message.from_user.id):
         return
     await state.clear()
-    sent = await message.answer("🛒 **Список покупок** (нажми, чтобы вычеркнуть):",
-                                reply_markup=build_list_kb("shop"), parse_mode="Markdown")
+    text = (
+        "🛒 <b>Список покупок</b>\n"
+        "<i>Нажми на пункт, чтобы вычеркнуть — обновится у обоих сразу.</i>"
+    )
+    sent = await message.answer(text, reply_markup=build_list_kb("shop"), parse_mode="HTML")
     save_active_message(message.from_user.id, "shop", sent.message_id)
 
 
@@ -171,8 +185,11 @@ async def show_chores(message: types.Message, state: FSMContext):
     if not is_allowed(message.from_user.id):
         return
     await state.clear()
-    sent = await message.answer("🧹 **Домашние дела:**",
-                                reply_markup=build_list_kb("chore"), parse_mode="Markdown")
+    text = (
+        "🧹 <b>Домашние дела</b>\n"
+        "<i>Отмечай выполненное — список синхронизируется в реальном времени.</i>"
+    )
+    sent = await message.answer(text, reply_markup=build_list_kb("chore"), parse_mode="HTML")
     save_active_message(message.from_user.id, "chore", sent.message_id)
 
 
@@ -181,8 +198,11 @@ async def show_bills(message: types.Message, state: FSMContext):
     if not is_allowed(message.from_user.id):
         return
     await state.clear()
-    sent = await message.answer("💸 **Регулярные платежи** (нажми на пункт, чтобы удалить):",
-                                reply_markup=build_bills_kb(), parse_mode="Markdown")
+    text = (
+        "💸 <b>Регулярные платежи</b>\n"
+        "<i>Напомню обоим в 10:00 в день оплаты. Нажми на платеж, чтобы удалить его.</i>"
+    )
+    sent = await message.answer(text, reply_markup=build_bills_kb(), parse_mode="HTML")
     save_active_message(message.from_user.id, "bill", sent.message_id)
 
 
@@ -204,7 +224,7 @@ async def clear_done(callback: types.CallbackQuery):
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("DELETE FROM items WHERE category = ? AND done = 1", (category,))
     await sync_lists(category)
-    await callback.answer("Выполненные пункты удалены")
+    await callback.answer("✨ Выполненные пункты убраны")
 
 
 @dp.callback_query(F.data.startswith("add:"))
@@ -212,15 +232,23 @@ async def start_add(callback: types.CallbackQuery, state: FSMContext):
     _, category = callback.data.split(":")
     if category == "shop":
         await state.set_state(Form.add_shop)
-        await callback.message.answer("Напиши, что купить (можно через запятую):")
+        await callback.message.answer(
+            "🛒 <b>Что добавить в покупки?</b>\n<i>Можно написать несколько товаров через запятую.</i>",
+            parse_mode="HTML"
+        )
     elif category == "chore":
         await state.set_state(Form.add_chore)
-        await callback.message.answer("Напиши домашнее дело:")
+        await callback.message.answer(
+            "🧹 <b>Какое дело добавить?</b>\n<i>Напиши задачу одним сообщением.</i>",
+            parse_mode="HTML"
+        )
     elif category == "bill":
         await state.set_state(Form.add_bill)
         await callback.message.answer(
-            "Введи платеж в формате:\n`Название | Сумма | День месяца`\nНапример: `Интернет | 700₽ | 25`",
-            parse_mode="Markdown"
+            "💸 <b>Новый регулярный платеж</b>\n"
+            "Введи в формате: <code>Название | Сумма | День месяца</code>\n\n"
+            "<i>Пример:</i> <code>Интернет | 700₽ | 25</code>",
+            parse_mode="HTML"
         )
     await callback.answer()
 
@@ -232,31 +260,41 @@ async def delete_bill(callback: types.CallbackQuery):
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("DELETE FROM bills WHERE id = ?", (bill_id,))
     await sync_lists("bill")
-    await callback.answer("Платеж удален")
+    await callback.answer("🗑 Платеж удален")
 
 
 # --- СОХРАНЕНИЕ ТЕКСТА ---
 @dp.message(Form.add_shop)
 async def save_shop(message: types.Message, state: FSMContext):
-    items = [x.strip() for x in message.text.split(",") if x.strip()]
+    items = [x.strip().capitalize() for x in message.text.split(",") if x.strip()]
     author = USER_NAMES.get(message.from_user.id, "")
     with sqlite3.connect(DB_PATH) as conn:
         for item in items:
             conn.execute("INSERT INTO items (category, text, added_by) VALUES ('shop', ?, ?)", (item, author))
     await state.clear()
-    sent = await message.answer("Добавлено в покупки:", reply_markup=build_list_kb("shop"))
+    added_str = html.escape(", ".join(items))
+    sent = await message.answer(
+        f"✅ Добавлено в покупки: <b>{added_str}</b>",
+        reply_markup=build_list_kb("shop"),
+        parse_mode="HTML"
+    )
     save_active_message(message.from_user.id, "shop", sent.message_id)
     await sync_lists("shop")
 
 
 @dp.message(Form.add_chore)
 async def save_chore(message: types.Message, state: FSMContext):
+    chore_text = message.text.strip().capitalize()
     author = USER_NAMES.get(message.from_user.id, "")
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("INSERT INTO items (category, text, added_by) VALUES ('chore', ?, ?)",
-                     (message.text.strip(), author))
+                     (chore_text, author))
     await state.clear()
-    sent = await message.answer("Добавлено в дела:", reply_markup=build_list_kb("chore"))
+    sent = await message.answer(
+        f"✅ Добавлено в дела: <b>{html.escape(chore_text)}</b>",
+        reply_markup=build_list_kb("chore"),
+        parse_mode="HTML"
+    )
     save_active_message(message.from_user.id, "chore", sent.message_id)
     await sync_lists("chore")
 
@@ -269,12 +307,19 @@ async def save_bill(message: types.Message, state: FSMContext):
         if not (1 <= day_int <= 31):
             raise ValueError
     except ValueError:
-        return await message.answer("Неверный формат. Пример: `Интернет | 700₽ | 25`", parse_mode="Markdown")
+        return await message.answer(
+            "⚠️ Неверный формат. Попробуй так:\n<code>Интернет | 700₽ | 25</code>",
+            parse_mode="HTML"
+        )
 
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("INSERT INTO bills (title, amount, day) VALUES (?, ?, ?)", (title, amount, day_int))
     await state.clear()
-    sent = await message.answer("Платеж сохранен:", reply_markup=build_bills_kb())
+    sent = await message.answer(
+        f"✅ Платеж сохранен: <b>{html.escape(title)}</b> ({html.escape(amount)}, {day_int}-го числа)",
+        reply_markup=build_bills_kb(),
+        parse_mode="HTML"
+    )
     save_active_message(message.from_user.id, "bill", sent.message_id)
     await sync_lists("bill")
 
@@ -307,8 +352,11 @@ async def handle_voice(message: types.Message):
             with sqlite3.connect(DB_PATH) as conn:
                 conn.execute("INSERT INTO items (category, text, added_by) VALUES ('chore', ?, ?)",
                              (clean_text, author))
-            sent = await message.answer(f"🎙 Добавил в дела: **{clean_text}**",
-                                        reply_markup=build_list_kb("chore"), parse_mode="Markdown")
+            sent = await message.answer(
+                f"🎙 Добавлено в дела: <b>{html.escape(clean_text)}</b>",
+                reply_markup=build_list_kb("chore"),
+                parse_mode="HTML"
+            )
             save_active_message(message.from_user.id, "chore", sent.message_id)
             await sync_lists("chore")
         else:
@@ -318,15 +366,19 @@ async def handle_voice(message: types.Message):
                 for item in items:
                     conn.execute("INSERT INTO items (category, text, added_by) VALUES ('shop', ?, ?)",
                                  (item, author))
-            sent = await message.answer(f"🎙 Добавил в покупки: **{', '.join(items)}**",
-                                        reply_markup=build_list_kb("shop"), parse_mode="Markdown")
+            added_str = html.escape(", ".join(items))
+            sent = await message.answer(
+                f"🎙 Добавлено в покупки: <b>{added_str}</b>",
+                reply_markup=build_list_kb("shop"),
+                parse_mode="HTML"
+            )
             save_active_message(message.from_user.id, "shop", sent.message_id)
             await sync_lists("shop")
 
     except sr.UnknownValueError:
-        await message.answer("Не удалось разобрать речь, попробуй сказать чуть четче.")
+        await message.answer("🤔 Не удалось разобрать речь — попробуй сказать чуть четче.")
     except Exception as e:
-        await message.answer(f"Ошибка обработки голоса: {e}")
+        await message.answer(f"⚠️ Ошибка обработки голоса: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
     finally:
         for path in (ogg_path, wav_path):
             if os.path.exists(path):
@@ -342,11 +394,11 @@ async def bills_reminder_loop():
             with sqlite3.connect(DB_PATH) as conn:
                 bills = conn.execute("SELECT title, amount FROM bills WHERE day = ?", (now.day,)).fetchall()
             if bills:
-                lines = "\n".join([f"• {title} — {amount}" for title, amount in bills])
-                text = f"⏰ **Напоминание о платежах на сегодня:**\n{lines}"
+                lines = "\n".join([f"• <b>{html.escape(title)}</b> — {html.escape(amount)}" for title, amount in bills])
+                text = f"⏰ <b>Напоминание о платежах на сегодня:</b>\n\n{lines}"
                 for uid in ALLOWED_USERS:
                     try:
-                        await bot.send_message(uid, text, parse_mode="Markdown")
+                        await bot.send_message(uid, text, parse_mode="HTML")
                     except Exception:
                         pass
             sent_today = now.date()
